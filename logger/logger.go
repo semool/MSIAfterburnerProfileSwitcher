@@ -1,304 +1,288 @@
+//go:build windows
+
 package logger
 
 import (
 	"bytes"
+	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"os"
-	"strings"
-	"syscall"
-	"sync"
 	"runtime"
+	"strings"
+	"sync"
 	"unsafe"
 
 	"MSIAfterburnerProfileSwitcher/trayicon"
+	"golang.org/x/sys/windows"
+)
+
+const (
+	windowWide     = 1024
+	windowHeight   = 768
+	fontName       = "Consolas"
+	fontSize       = -15
+	wmDestroy      = 0x0002
+	wmSetFont      = 0x0030
+	wmSetIcon      = 0x0080
+	wmCtlColorEdit = 0x0133
+	wmAppFlush     = 0x8001
+	wmAppFocus     = 0x8002
 )
 
 var (
-	logBuffer     bytes.Buffer
-	logMutex      sync.Mutex
-	logWindowHwnd syscall.Handle
-	logEditHwnd   syscall.Handle
-	logWindowOpen bool
-	hBackgroundBrush syscall.Handle
-	consoleVisible = true
+	// Both the log and shared window state are protected by this mutex.
+	logMutex     sync.Mutex
+	logBuffer    bytes.Buffer
+	logWindow    uintptr
+	opening      bool
+	flushPending bool
 
-	globalLogger = struct {
-		subscribers []chan string
-		mutex       sync.Mutex
-	}{}
+	// The following fields belong exclusively to the locked window thread.
+	editWindow      uintptr
+	backgroundBrush uintptr
+	logOffset       int
 
-	windowChannel chan string
-
-	windowWide = 1024
-	windowHeight = 768
-
-	fontName = "Consolas"
-	fontSize = -15
-
-	gdi32 = syscall.NewLazyDLL("gdi32.dll")
-	user32 = syscall.NewLazyDLL("user32.dll")
-	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	gdi32                   = windows.NewLazySystemDLL("gdi32.dll")
+	user32                  = windows.NewLazySystemDLL("user32.dll")
+	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
+	procSendMessage         = user32.NewProc("SendMessageW")
+	procPostMessage         = user32.NewProc("PostMessageW")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procShowWindow          = user32.NewProc("ShowWindow")
+	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	procDefWindowProc       = user32.NewProc("DefWindowProcW")
+	procGetTextLength       = user32.NewProc("GetWindowTextLengthW")
+	procSetTextColor        = gdi32.NewProc("SetTextColor")
+	procSetBkColor          = gdi32.NewProc("SetBkColor")
+	procDeleteObject        = gdi32.NewProc("DeleteObject")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
+	procDestroyIcon         = user32.NewProc("DestroyIcon")
+	procRegisterClass       = user32.NewProc("RegisterClassW")
+	procUnregisterClass     = user32.NewProc("UnregisterClassW")
+	procCreateWindow        = user32.NewProc("CreateWindowExW")
+	procGetMessage          = user32.NewProc("GetMessageW")
+	procTranslateMessage    = user32.NewProc("TranslateMessage")
+	procDispatchMessage     = user32.NewProc("DispatchMessageW")
 )
 
-// Logger
+// Construct only one Go callback for all log-window lifetimes.
+var windowProcedure = windows.NewCallback(logWindowProc)
+
+type message struct {
+	Hwnd           uintptr
+	Message        uint32
+	WParam, LParam uintptr
+	Time           uint32
+	Pt             struct{ X, Y int32 }
+	Private        uint32
+}
+
+type windowClass struct {
+	Style                              uint32
+	WndProc                            uintptr
+	ClsExtra, WndExtra                 int32
+	Instance, Icon, Cursor, Background uintptr
+	MenuName, ClassName                *uint16
+}
+
 type winLogWriter struct{}
 
-func (w winLogWriter) Write(p []byte) (n int, err error) {
+func (winLogWriter) Write(p []byte) (int, error) {
 	logMutex.Lock()
 	defer logMutex.Unlock()
 	logBuffer.Write(p)
-	globalLogger.mutex.Lock()
-	defer globalLogger.mutex.Unlock()
-
-	for _, ch := range globalLogger.subscribers {
-		select {
-		case ch <- string(p):
-		default:
-		}
+	if logWindow != 0 && !flushPending {
+		// Queue a single asynchronous notification; no synchronous cross-thread
+		// calls and no dropped lines even when hundreds of messages arrive.
+		ret, _, _ := procPostMessage.Call(logWindow, wmAppFlush, 0, 0)
+		flushPending = ret != 0
 	}
 	return len(p), nil
 }
 
-// Start Logger
-func InitLogger() {
-	//log.SetFlags(log.Ltime)
+func InitLogger() { log.SetOutput(io.MultiWriter(winLogWriter{}, os.Stdout)) }
 
-	if consoleVisible {
-		// Console exist
-		log.SetOutput(io.MultiWriter(winLogWriter{}, os.Stdout))
-	} else {
-		// No Console -ldflags="-H windowsgui"
-		log.SetOutput(winLogWriter{})
-	}
-}
-
-// Append Text
-func appendTextToEdit(text string) {
-	if logEditHwnd == 0 {
+// The edit control is touched only by its owner thread.
+func flushLog() {
+	logMutex.Lock()
+	text := string(logBuffer.Bytes()[logOffset:])
+	logOffset = logBuffer.Len()
+	flushPending = false
+	logMutex.Unlock()
+	if editWindow == 0 || text == "" {
 		return
 	}
-
-	text = strings.ReplaceAll(text, "\n", "\r\n")
-	EM_SETSEL := uintptr(0x00B1)
-	EM_REPLACESEL := uintptr(0x00C2)
-	user32.NewProc("SendMessageW").Call(uintptr(logEditHwnd), EM_SETSEL, ^uintptr(0), ^uintptr(0))
-	user32.NewProc("SendMessageW").Call(uintptr(logEditHwnd), EM_REPLACESEL, 0, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(text))))
-}
-
-//Set Window Icon from embedded Icon
-func setWindowIconFromICO(hwnd syscall.Handle, iconData []byte) {
-	if hwnd == 0 || len(iconData) == 0 {
-		return
-	}
-
-	tmpFile, err := ioutil.TempFile("", "icon-*.ico")
-
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
+	text = strings.ReplaceAll(text, "\x00", "�")
+	ptr, err := windows.UTF16PtrFromString(text)
 	if err != nil {
 		return
 	}
-
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Write(iconData)
-	tmpFile.Close()
-	IMAGE_ICON := uintptr(1)
-	LR_LOADFROMFILE := uintptr(0x00000010)
-	ICON_BIG := uintptr(1)
-	ICON_SMALL := uintptr(0)
-
-	hIcon, _, _ := user32.NewProc("LoadImageW").Call(
-		0,
-		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(tmpFile.Name()))),
-		IMAGE_ICON,
-		32, 32,
-		LR_LOADFROMFILE,
-	)
-
-	if hIcon != 0 {
-		const WM_SETICON = 0x80
-		user32.NewProc("SendMessageW").Call(uintptr(hwnd), WM_SETICON, ICON_BIG, hIcon)
-		user32.NewProc("SendMessageW").Call(uintptr(hwnd), WM_SETICON, ICON_SMALL, hIcon)
-	}
+	end, _, _ := procGetTextLength.Call(editWindow)
+	procSendMessage.Call(editWindow, 0x00B1, end, end)                        // EM_SETSEL
+	procSendMessage.Call(editWindow, 0x00C2, 0, uintptr(unsafe.Pointer(ptr))) // EM_REPLACESEL
+	procSendMessage.Call(editWindow, 0x00B7, 0, 0)                            // EM_SCROLLCARET
+	runtime.KeepAlive(ptr)
 }
 
-// Open/Focus Log Window
+func logWindowProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
+	switch msg {
+	case wmCtlColorEdit:
+		procSetTextColor.Call(wparam, 0x00FFFFFF)
+		procSetBkColor.Call(wparam, 0x00000000)
+		return backgroundBrush
+	case wmAppFlush:
+		flushLog()
+		return 0
+	case wmAppFocus:
+		procShowWindow.Call(hwnd, 9) // SW_RESTORE (also restores minimized window)
+		procSetForegroundWindow.Call(hwnd)
+		return 0
+	case wmDestroy:
+		logMutex.Lock()
+		logWindow = 0
+		flushPending = false
+		logMutex.Unlock()
+		editWindow = 0
+		procPostQuitMessage.Call(0)
+		return 0
+	}
+	ret, _, _ := procDefWindowProc.Call(hwnd, uintptr(msg), wparam, lparam)
+	return ret
+}
+
 func OpenOrFocusLogWindow() {
-	if logWindowOpen && logWindowHwnd != 0 {
-		user32.NewProc("ShowWindow").Call(uintptr(logWindowHwnd), 5)
-		user32.NewProc("SetForegroundWindow").Call(uintptr(logWindowHwnd))
+	logMutex.Lock()
+	defer logMutex.Unlock()
+	if logWindow != 0 {
+		procPostMessage.Call(logWindow, wmAppFocus, 0, 0)
 		return
 	}
+	if opening {
+		return
+	}
+	opening = true
 	go createLogWindow()
 }
 
-// Create Log Window
 func createLogWindow() {
+	// Keep the window's message queue bound to this goroutine. Returning
+	// while locked terminates the dedicated OS thread, even on an early error.
 	runtime.LockOSThread()
-
-	// black bg
-	brush, _, _ := gdi32.NewProc("CreateSolidBrush").Call(0x000000)
-	hBackgroundBrush = syscall.Handle(brush)
-
-	className := syscall.StringToUTF16Ptr("MyLogWindowClass")
-
-	const WM_CTLCOLOREDIT = 0x0133
-	wndProc := syscall.NewCallback(func(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) uintptr {
-	switch msg {
-
-	case WM_CTLCOLOREDIT:
-		hdc := wparam
-
-		// white Text
-		gdi32.NewProc("SetTextColor").Call(hdc, 0x00FFFFFF) // RGB(255,255,255)
-		// black bg
-		gdi32.NewProc("SetBkColor").Call(hdc, 0x00000000) // RGB(0,0,0)
-
-		return uintptr(hBackgroundBrush)
-
-	case 0x0002:
-		logMutex.Lock()
-		logWindowOpen = false
-		logWindowHwnd = 0
-		logEditHwnd = 0
-		logMutex.Unlock()
-		return 0
-	}
-
-	ret, _, _ := user32.NewProc("DefWindowProcW").Call(uintptr(hwnd), uintptr(msg), wparam, lparam)
-	return ret
-})
-
-	hInstance, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
-	var wc struct {
-		Style         uint32
-		LpfnWndProc   uintptr
-		CbClsExtra    int32
-		CbWndExtra    int32
-		HInstance     uintptr
-		HIcon         uintptr
-		HCursor       uintptr
-		HbrBackground uintptr
-		LpszMenuName  *uint16
-		LpszClassName *uint16
-	}
-	wc.LpfnWndProc = wndProc
-	wc.HInstance = hInstance
-	wc.LpszClassName = className
-	user32.NewProc("RegisterClassW").Call(uintptr(unsafe.Pointer(&wc)))
-
-	// Fixed Window without resize
-	const WS_OVERLAPPEDWINDOW = 0x00CF0000
-	const WS_THICKFRAME = 0x00040000
-	const WS_MAXIMIZEBOX = 0x00010000
-	style := WS_OVERLAPPEDWINDOW &^ (WS_THICKFRAME | WS_MAXIMIZEBOX)
-	//
-
-	hwnd, _, _ := user32.NewProc("CreateWindowExW").Call(
-		0,
-		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("MSI Afterburner Profile Switcher Log"))),
-		uintptr(style),
-		200, 200, uintptr(windowWide), uintptr(windowHeight),
-		0, 0, hInstance, 0,
-	)
-
-	logWindowHwnd = syscall.Handle(hwnd)
-	logWindowOpen = true
-
-	// Set Window Icon
-	setWindowIconFromICO(logWindowHwnd, trayicon.IconData)
-
-	// Edit-Control
-	editClass := syscall.StringToUTF16Ptr("EDIT")
-	editHwnd, _, _ := user32.NewProc("CreateWindowExW").Call(
-		0,
-		uintptr(unsafe.Pointer(editClass)),
-		0,
-		0x50210044,
-		0, 0, uintptr(windowWide)-19, uintptr(windowHeight)-46,
-		hwnd, 0, hInstance, 0,
-	)
-	logEditHwnd = syscall.Handle(editHwnd)
-	setLogFont()
-
-	user32.NewProc("ShowWindow").Call(hwnd, 5)
-	user32.NewProc("UpdateWindow").Call(hwnd)
-
-	// Old Logs
-	logMutex.Lock()
-	appendTextToEdit(strings.ReplaceAll(logBuffer.String(), "\n", "\r\n"))
-	logMutex.Unlock()
-
-	// Subscriber
-	if windowChannel == nil {
-		windowChannel = make(chan string, 100)
-		globalLogger.mutex.Lock()
-		globalLogger.subscribers = append(globalLogger.subscribers, windowChannel)
-		globalLogger.mutex.Unlock()
-
-		go func() {
-			for text := range windowChannel {
-				if logEditHwnd != 0 {
-					appendTextToEdit(text)
-				}
-			}
-		}()
-	}
-
 	defer func() {
-		if windowChannel != nil {
-			globalLogger.mutex.Lock()
-			for i, ch := range globalLogger.subscribers {
-				if ch == windowChannel {
-					globalLogger.subscribers = append(globalLogger.subscribers[:i], globalLogger.subscribers[i+1:]...)
-					break
-				}
-			}
-			globalLogger.mutex.Unlock()
-			close(windowChannel)
-			windowChannel = nil
-		}
+		logMutex.Lock()
+		logWindow, opening, flushPending = 0, false, false
+		logMutex.Unlock()
 	}()
-
-	// Message Loop
-	var msg struct {
-		Hwnd    uintptr
-		Message uint32
-		WParam  uintptr
-		LParam  uintptr
-		Time    uint32
-		Pt      struct{ X, Y int32 }
-	}
-
-	for {
-		ret, _, _ := user32.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-		if int32(ret) <= 0 {
-			break
-		}
-		user32.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&msg)))
-		user32.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&msg)))
+	if err := runLogWindow(); err != nil {
+		log.Printf("Unable to open log window: %v", err)
 	}
 }
 
-// Create Font
-func setLogFont() {
-	if logEditHwnd == 0 {
-		return
+func runLogWindow() error {
+	brush, _, err := gdi32.NewProc("CreateSolidBrush").Call(0)
+	if brush == 0 {
+		return fmt.Errorf("CreateSolidBrush: %w", err)
 	}
-	CreateFontW := gdi32.NewProc("CreateFontW")
-	height := int32(fontSize)
-	hFont, _, _ := CreateFontW.Call(
-		uintptr(height),
-		0,
-		0, 0,
-		400,
-		0, 0, 0,
-		0,
-		0, 0, 0, 0,
-		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(fontName))),
-	)
+	backgroundBrush = brush
+	defer func() { procDeleteObject.Call(brush); backgroundBrush = 0 }()
+	className := windows.StringToUTF16Ptr("MSIAfterburnerProfileSwitcherLogWindow")
+	instance, _, err := kernel32.NewProc("GetModuleHandleW").Call(0)
+	if instance == 0 {
+		return fmt.Errorf("GetModuleHandleW: %w", err)
+	}
+	cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512) // shared IDC_ARROW
+	wc := windowClass{WndProc: windowProcedure, Instance: instance, Cursor: cursor, ClassName: className}
+	atom, _, err := procRegisterClass.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom == 0 {
+		return fmt.Errorf("RegisterClassW: %w", err)
+	}
+	defer func() { procUnregisterClass.Call(uintptr(unsafe.Pointer(className)), instance) }()
+	style := uintptr(0x00CF0000 &^ (0x00040000 | 0x00010000)) // fixed size
+	title := windows.StringToUTF16Ptr("MSI Afterburner Profile Switcher Log")
+	hwnd, _, err := procCreateWindow.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)), style, 200, 200, windowWide, windowHeight, 0, 0, instance, 0)
+	if hwnd == 0 {
+		return fmt.Errorf("CreateWindowExW: %w", err)
+	}
+	// Destroy the window before releasing resources it may still be using.
+	var font, icon uintptr
+	defer func() {
+		// A normally closed window is already destroyed. This also handles
+		// initialization or message-loop failures without leaking resources.
+		if alive, _, _ := user32.NewProc("IsWindow").Call(hwnd); alive != 0 {
+			procDestroyWindow.Call(hwnd)
+		}
+		if font != 0 {
+			procDeleteObject.Call(font)
+		}
+		if icon != 0 {
+			procDestroyIcon.Call(icon)
+		}
+		editWindow = 0
+	}()
+	icon = loadWindowIcon()
+	if icon != 0 {
+		procSendMessage.Call(hwnd, wmSetIcon, 0, icon)
+		procSendMessage.Call(hwnd, wmSetIcon, 1, icon)
+	}
+	editClass := windows.StringToUTF16Ptr("EDIT")
+	// Preserve multiline edit control, black/white appearance and fixed size.
+	edithwnd, _, err := procCreateWindow.Call(0, uintptr(unsafe.Pointer(editClass)), 0, 0x50210044, 0, 0, windowWide-19, windowHeight-46, hwnd, 0, instance, 0)
+	if edithwnd == 0 {
+		return fmt.Errorf("CreateWindowExW (edit): %w", err)
+	}
+	editWindow = edithwnd
+	font = createLogFont()
+	if font != 0 {
+		procSendMessage.Call(editWindow, wmSetFont, font, 1)
+	}
+	procSendMessage.Call(editWindow, 0x00C5, 0x7FFFFFFE, 0) // EM_SETLIMITTEXT
+	logOffset = 0
+	logMutex.Lock()
+	logWindow = hwnd
+	flushPending = false
+	logMutex.Unlock()
+	flushLog()
+	procShowWindow.Call(hwnd, 5)
+	user32.NewProc("UpdateWindow").Call(hwnd)
+	var msg message
+	for {
+		ret, _, err := procGetMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(ret) == -1 {
+			return fmt.Errorf("GetMessageW: %w", err)
+		}
+		if ret == 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+	return nil
+}
 
-	WM_SETFONT := uintptr(0x0030)
-	user32.NewProc("SendMessageW").Call(uintptr(logEditHwnd), WM_SETFONT, hFont, 1)
+func loadWindowIcon() uintptr {
+	file, err := os.CreateTemp("", "msi-profile-switcher-*.ico")
+	if err != nil {
+		return 0
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(trayicon.IconData)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		return 0
+	}
+	name, err := windows.UTF16PtrFromString(file.Name())
+	if err != nil {
+		return 0
+	}
+	icon, _, _ := user32.NewProc("LoadImageW").Call(0, uintptr(unsafe.Pointer(name)), 1, 32, 32, 0x10)
+	return icon
+}
+
+func createLogFont() uintptr {
+	name := windows.StringToUTF16Ptr(fontName)
+	height := int32(fontSize)
+	font, _, _ := gdi32.NewProc("CreateFontW").Call(uintptr(height), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, uintptr(unsafe.Pointer(name)))
+	return font
 }

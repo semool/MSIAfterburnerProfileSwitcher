@@ -2,9 +2,9 @@
 A smart, event-driven utility for Windows that automatically applies MSI Afterburner profiles based on the application you are currently using.
 
 ## Description
-MSIAfterburnerProfileSwitcher is a lightweight, background utility designed to automate your system's overclocking profiles. Instead of keeping your computer's GPU constantly overclocked, this script intelligently applies specific MSI Afterburner profiles only when a designated application is running and in focus.
+MSIAfterburnerProfileSwitcher is a lightweight, background utility designed to automate your system's overclocking profiles. Instead of keeping your computer's GPU constantly overclocked, this script intelligently applies specific MSI Afterburner profiles when a designated application is running, prioritizing the foreground application.
 
-When you launch a game or a demanding application from your configured list, the script instantly applies your "On" profile. When you switch to another application or close the target application, it seamlessly reverts to your "Off" profile. This ensures you get maximum performance when you need it and maintain efficiency and lower temperatures when you don't.
+When you launch a game or a demanding application from your configured list, the script instantly applies your "On" profile. When the last matching application closes, it reverts to your "Off" profile. A matching background application can keep its profile active. This ensures you get maximum performance when you need it and maintain efficiency and lower temperatures when you don't.
 
 If multiple target applications are open, the script is smart enough to apply the correct profile for the application that is currently selected and in the foreground.
 
@@ -14,19 +14,19 @@ If multiple target applications are open, the script is smart enough to apply th
 * **Highly Configurable:** All settings, including Afterburner's path, profiles, and target applications, are managed in a simple config.json file.
 * **Notifications:** Can send a Toast Notification when the Profile is changed.
 * **Two Monitoring Modes:**
-    * **Event (Default):** An efficient, instant-reaction mode that uses system event hooks to detect application changes with no delay.
+    * **Event (Default):** An event-driven mode that combines window-event bursts over 100 ms and performs a lightweight process reconciliation every 3 seconds to catch missed events.
     * **Poll:** A fallback mode that checks for active applications on a timed interval.
-* **Partial Matching:** Detects applications even if the keyword in your config is only part of the process name or window title (e.g., "mygame" will match "mygame.exe").
+* **Exact Executable Matching:** Keys ending in `.exe` match only the full executable name of a running process, case-insensitively. Opening an executable in an editor or viewing its filename cannot trigger its profile. Other keywords retain legacy partial matching against process names and window titles.
 * **Run as Administrator:** Includes an embedded manifest to ensure it always runs with the necessary permissions to control MSI Afterburner.
 
 ## How It Works
 The application runs a continuous monitoring loop with the following priority:
 
-1. **Foreground Check:** It first checks if the currently active (foreground) window or its process name contains a keyword from your `overrides` list. If it does, the corresponding profile is applied.
-2. **Background Check:** If the foreground application is not a target, it scans all running processes and visible windows to see if any of them contain a target keyword. This is useful for background tasks.
+1. **Foreground Check:** A native Toolhelp process snapshot identifies the foreground window's owning process. Its name is checked first, then its title (only for legacy keywords without `.exe`).
+2. **Background Check:** The same snapshot is searched for matching running processes. When several match, the previously selected target is retained if still running; otherwise selection is deterministic (exact names, longer keywords, then alphabetical order). Visible window titles are only considered for legacy keywords, if no process matches.
 3. **Default State:** If no target applications are found, it applies the default `profile_off`.
 
-The application is state-aware and will only send a command to MSI Afterburner when a profile change is actually needed, preventing redundant actions.
+The application is state-aware and only sends a command when the desired profile or Afterburner path changes, or a previous command failed. Failed process scans retain the last requested profile. The configuration is reread at every check without requiring a restart for profile, target, notification or path changes. Monitoring mode and polling interval are selected at startup.
 
 ## Installation & Setup
 ### Prerequisites
@@ -40,15 +40,15 @@ _I have included the downloadable binarie for Windows, but if you want to build 
 
 ### Manual Steps
 1. **Install Resource Tool:** The project uses a manifest to request administrator privileges. You need `go-rsrc` to embed it. Install it with:
-   * `go install github.com/akavel/rsrc@latest`
+   * `go install github.com/akavel/rsrc@v0.10.2`
 3. **Generate Resource File:** In the project's root directory, run `rsrc` to create the `.syso` file that the Go compiler will automatically embed:
-   * `rsrc -manifest main.manifest -ico trayicon/icon.ico`
+   * `rsrc -arch amd64 -manifest main.manifest -ico trayicon/icon.ico -o resource_windows_amd64.syso`
 3. **Build the Executable**:
-   * `go build -trimpath -gcflags "-l -B" -ldflags="-s -w -H windowsgui" -o MSIAfterburnerProfileSwitcher.exe`
+   * `go build -trimpath -ldflags="-s -w -H windowsgui" -o MSIAfterburnerProfileSwitcher.exe`
 
 ## Configuration
 The application is controlled by the `MSIAfterburnerProfileSwitcher.json` file, which will be created with default values on the first run.
-A complete Example Config is placed in the config dir in this Repository: [Complete Example Config](https://github.com/semool/MSIAfterburnerScript/blob/main/config/MSIAfterburnerProfileSwitcher-Example.json)
+A complete Example Config is placed in the config dir in this Repository: [Complete Example Config](https://github.com/semool/MSIAfterburnerProfileSwitcher/blob/main/config/MSIAfterburnerProfileSwitcher-Example.json)
 
 ```json
 {
@@ -72,9 +72,9 @@ A complete Example Config is placed in the config dir in this Repository: [Compl
 * **profile_off:** The profile to apply when no target applications are active.
 * **delay_seconds:** (Only used in poll mode) The number of seconds to wait between checks.
 * **monitoring_mode:** Can be "event" (recommended) or "poll". 
-  * "event" mode uses system hooks to detect changes instantly, while "poll" mode checks at regular intervals from the `delay_seconds` value.
+  * "event" mode uses system hooks plus periodic reconciliation every 3 seconds; "poll" uses the configured `delay_seconds` interval.
 * **overrides:** This is your list of target applications and their specific profiles.
-    * The key is the keyword to search for (case-insensitive). This can be part of a process name or window title. 
+    * A key ending in `.exe` must match the complete running executable name (case-insensitive). For other keys, legacy partial process and window-title matching is preserved. Use full `.exe` names for execution-only detection.
     * The value is the specific profile to apply (e.g., "-Profile4"). If you leave the value as an empty string (""), the default profile_on will be used for that target.
 ## Usage
 1. Configure your `MSIAfterburnerProfileSwitcher.json` file with your desired settings and targets.

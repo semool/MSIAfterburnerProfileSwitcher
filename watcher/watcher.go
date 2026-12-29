@@ -1,236 +1,215 @@
+//go:build windows
+
 package watcher
 
 import (
-	"log"
-	"path/filepath"
+	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"unsafe"
 
-	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/sys/windows"
 )
 
-// WinEvent constants for event-driven watching
 const (
-	eventSystemForeground = 0x0003
-	eventObjectCreate     = 0x8000
-	eventObjectDestroy    = 0x8001
-	wndOutofcontext       = 0x0000
+	eventSystemForeground  = 0x0003
+	eventObjectCreate      = 0x8000
+	eventObjectDestroy     = 0x8001
+	winEventOutOfContext   = 0x0000
+	winEventSkipOwnProcess = 0x0002
 )
 
-// Lazy-load necessary DLL procedures for performance.
 var (
 	user32                       = windows.NewLazySystemDLL("user32.dll")
 	procGetForegroundWindow      = user32.NewProc("GetForegroundWindow")
-	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
-	procGetWindowTextW           = user32.NewProc("GetWindowTextW")
+	procGetWindowThreadProcessID = user32.NewProc("GetWindowThreadProcessId")
+	procGetWindowText            = user32.NewProc("GetWindowTextW")
 	procGetWindowTextLen         = user32.NewProc("GetWindowTextLengthW")
 	procEnumWindows              = user32.NewProc("EnumWindows")
 	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
 	procSetWinEventHook          = user32.NewProc("SetWinEventHook")
 	procUnhookWinEvent           = user32.NewProc("UnhookWinEvent")
-	procGetMessageW              = user32.NewProc("GetMessageW")
+	procGetMessage               = user32.NewProc("GetMessageW")
 	procTranslateMessage         = user32.NewProc("TranslateMessage")
-	procDispatchMessageW         = user32.NewProc("DispatchMessageW")
-
-	kernel32        = windows.NewLazySystemDLL("kernel32.dll")
-	procOpenProcess = kernel32.NewProc("OpenProcess")
-	procCloseHandle = kernel32.NewProc("CloseHandle")
-
-	psapi                    = windows.NewLazySystemDLL("psapi.dll")
-	procGetModuleFileNameExW = psapi.NewProc("GetModuleFileNameExW")
-
-	callbackOnce sync.Once
-	callbackPtr  uintptr
-	globalWinEventProc uintptr
+	procDispatchMessage          = user32.NewProc("DispatchMessageW")
 )
 
-type enumContext struct {
-	keywords []string
-	found    string
+// MSG with the native Windows field sizes/alignment, on both x86 and x64.
+type message struct {
+	Hwnd           uintptr
+	Message        uint32
+	WParam, LParam uintptr
+	Time           uint32
+	Pt             struct{ X, Y int32 }
+	Private        uint32
 }
 
-// StartEventWatcher sets up Windows event hooks to listen for system events.
-func StartEventWatcher(handler func()) {
-	go func() {
-		winEventProc := syscall.NewCallback(func(hWinEventHook syscall.Handle, event uint32, hwnd syscall.Handle, idObject int32, idChild int32, idEventThread uint32, dwmsEventTime uint32) uintptr {
-			handler()
-			return 0
-		})
-
-		hookForeground, _, err := procSetWinEventHook.Call(uintptr(eventSystemForeground), uintptr(eventSystemForeground), 0, winEventProc, 0, 0, uintptr(wndOutofcontext))
-		if hookForeground == 0 {
-			log.Fatalf("Fatal: Could not set foreground event hook: %v", err)
+// WatchEvents runs until Windows terminates its message loop or a hook fails.
+// signal must be nonblocking: never scan processes or launch Afterburner in a
+// WinEvent callback. The OS delivers events on the registering thread.
+func WatchEvents(signal func()) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	callback := windows.NewCallback(func(_ uintptr, event uint32, hwnd uintptr, objectID, childID int32, _ uint32, _ uint32) uintptr {
+		if hwnd != 0 && (event == eventSystemForeground || (objectID == 0 && childID == 0)) {
+			signal()
 		}
-
-		hookCreate, _, err := procSetWinEventHook.Call(uintptr(eventObjectCreate), uintptr(eventObjectDestroy), 0, winEventProc, 0, 0, uintptr(wndOutofcontext))
-		if hookCreate == 0 {
-			log.Fatalf("Fatal: Could not set create/destroy event hook: %v", err)
-		}
-
-		defer procUnhookWinEvent.Call(hookForeground)
-		defer procUnhookWinEvent.Call(hookCreate)
-
-		var msg struct{ Hwnd, Message, WParam, LParam, Time, Pt uintptr }
-		for {
-			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-			if int32(ret) == -1 {
-				break
-			}
-			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
-		}
-	}()
-}
-
-// FirstActiveTarget checks for a target using partial matching, prioritizing the foreground application.
-// It returns the *keyword* that was matched, and a boolean indicating if a match was found.
-func FirstActiveTarget(targets map[string]string) (string, bool) {
-	keywords := make([]string, 0, len(targets))
-	for k := range targets {
-		keywords = append(keywords, k)
+		return 0
+	})
+	flags := uintptr(winEventOutOfContext | winEventSkipOwnProcess)
+	foreground, _, err := procSetWinEventHook.Call(eventSystemForeground, eventSystemForeground, 0, callback, 0, 0, flags)
+	if foreground == 0 {
+		return fmt.Errorf("foreground hook: %w", err)
 	}
-	checkers := []func([]string) (string, bool){getForegroundTarget, isProcessActive, isWindowActive}
-	for _, checker := range checkers {
-		if name, ok := checker(keywords); ok {
-			return name, true
-		}
+	defer procUnhookWinEvent.Call(foreground)
+	objects, _, err := procSetWinEventHook.Call(eventObjectCreate, eventObjectDestroy, 0, callback, 0, 0, flags)
+	if objects == 0 {
+		return fmt.Errorf("window create/destroy hook: %w", err)
 	}
-	return "", false
+	defer procUnhookWinEvent.Call(objects)
+	// Close the startup race between the first state check and hook registration.
+	signal()
+	var msg message
+	for {
+		ret, _, err := procGetMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		switch int32(ret) {
+		case -1:
+			return fmt.Errorf("event message loop: %w", err)
+		case 0:
+			return nil
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
+	}
 }
 
-// getForegroundTarget checks if the foreground app's process or title contains a keyword.
-func getForegroundTarget(keywords []string) (string, bool) {
-	lowerKeywords := make([]string, len(keywords))
-	for i, kw := range keywords {
-		lowerKeywords[i] = strings.ToLower(kw)
+type runningProcess struct {
+	pid  uint32
+	name string
+}
+
+func processSnapshot() ([]runningProcess, error) {
+	handle, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(handle)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(handle, &entry); err != nil {
+		return nil, err
+	}
+	processes := make([]runningProcess, 0, 256)
+	for {
+		processes = append(processes, runningProcess{entry.ProcessID, strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))})
+		err := windows.Process32Next(handle, &entry)
+		if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+			return processes, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// FirstActiveTarget prioritizes the foreground process, then its legacy window
+// title, then running background processes, then legacy visible window titles.
+// A failed process snapshot is not the same as no active target.
+func FirstActiveTarget(overrides map[string]string, previous string) (string, bool, error) {
+	targets := makeTargets(overrides)
+	if len(targets) == 0 {
+		return "", false, nil
 	}
 	hwnd, _, _ := procGetForegroundWindow.Call()
-	if hwnd == 0 {
-		return "", false
-	}
-	title := getWindowText(windows.HWND(hwnd))
-	if title != "" {
-		if found, ok := containsKeyword(title, lowerKeywords); ok {
-			return found, true
-		}
-	}
 	var pid uint32
-	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-	if pid == 0 {
-		return "", false
+	if hwnd != 0 {
+		procGetWindowThreadProcessID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 	}
-	handle, _, _ := procOpenProcess.Call(windows.PROCESS_QUERY_INFORMATION|windows.PROCESS_VM_READ, 0, uintptr(pid))
-	if handle == 0 {
-		return "", false
-	}
-	defer procCloseHandle.Call(handle)
-	buf := make([]uint16, windows.MAX_PATH)
-	n, _, _ := procGetModuleFileNameExW.Call(handle, 0, uintptr(unsafe.Pointer(&buf[0])), windows.MAX_PATH)
-	if n > 0 {
-		exePath := windows.UTF16ToString(buf[:n])
-		lowerExeName := strings.ToLower(filepath.Base(exePath))
-		if found, ok := containsKeyword(lowerExeName, lowerKeywords); ok {
-			return found, true
-		}
-	}
-	return "", false
-}
-
-func containsKeyword(text string, lowerKeywords []string) (string, bool) {
-	lowerText := strings.ToLower(text)
-	for _, kw := range lowerKeywords {
-		if strings.Contains(lowerText, kw) {
-			return kw, true
-		}
-	}
-	return "", false
-}
-
-// isProcessActive checks if any running process name contains a keyword.
-func isProcessActive(keywords []string) (string, bool) {
-	lowerKeywords := make([]string, len(keywords))
-	for i, k := range keywords {
-		lowerKeywords[i] = strings.ToLower(k)
-	}
-	processes, err := process.Processes()
+	processes, err := processSnapshot()
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("process snapshot: %w", err)
 	}
+	names := make([]string, 0, len(processes))
 	for _, p := range processes {
-		name, err := p.Name()
-		if err != nil {
-			continue
-		}
-		lowerName := strings.ToLower(name)
-		for _, kw := range lowerKeywords {
-			if strings.Contains(lowerName, kw) {
-				return kw, true
+		if pid != 0 && p.pid == pid {
+			if key, ok := processTarget(targets, p.name); ok {
+				return key, true, nil
 			}
 		}
+		names = append(names, p.name)
 	}
-	return "", false
+	// All .exe targets are explicitly excluded from title comparisons.
+	legacy := false
+	for _, t := range targets {
+		if !t.exactExe {
+			legacy = true
+			break
+		}
+	}
+	if legacy && hwnd != 0 {
+		if key, ok := titleTarget(targets, windowText(hwnd)); ok {
+			return key, true, nil
+		}
+	}
+	if key, ok := backgroundTarget(targets, names, previous); ok {
+		return key, true, nil
+	}
+	if legacy {
+		if key, ok := visibleWindowTarget(targets); ok {
+			return key, true, nil
+		}
+	}
+	return "", false, nil
 }
 
-// isWindowActive checks if any visible window title contains a keyword.
-func isWindowActive(keywords []string) (string, bool) {
-	ctx := enumContext{
-		keywords: keywords,
-		found:    "",
+// EnumWindows calls back synchronously. Serialize enumerations and protect
+// the shared context, avoiding any Go pointer round-trip through LPARAM.
+var (
+	enumMu        sync.Mutex
+	enumContextMu sync.Mutex
+	enumTargets   []target
+	enumFound     string
+)
+
+var enumCallback = windows.NewCallback(func(hwnd, _ uintptr) uintptr {
+	visible, _, _ := procIsWindowVisible.Call(hwnd)
+	if visible != 0 {
+		title := windowText(hwnd)
+		enumContextMu.Lock()
+		defer enumContextMu.Unlock()
+		if key, ok := titleTarget(enumTargets, title); ok {
+			enumFound = key
+			return 0
+		}
 	}
-	cb := getEnumWindowsCallback()
-	ret, _, err := procEnumWindows.Call(
-		cb,
-		uintptr(unsafe.Pointer(&ctx)),
-	)
-	if ret == 0 && ctx.found == "" && err != nil {
-		log.Printf("EnumWindows failed: %v", err)
-	}
-	if ctx.found != "" {
-		return ctx.found, true
-	}
-	return "", false
+	return 1
+})
+
+func visibleWindowTarget(targets []target) (string, bool) {
+	enumMu.Lock()
+	defer enumMu.Unlock()
+	enumContextMu.Lock()
+	enumTargets, enumFound = targets, ""
+	enumContextMu.Unlock()
+	procEnumWindows.Call(enumCallback, 0)
+	enumContextMu.Lock()
+	defer enumContextMu.Unlock()
+	found := enumFound
+	enumTargets, enumFound = nil, ""
+	return found, found != ""
 }
 
-func getEnumWindowsCallback() uintptr {
-	callbackOnce.Do(func() {
-		callbackPtr = windows.NewCallback(func(hwnd windows.HWND, lParam uintptr) uintptr {
-			ctx := (*enumContext)(unsafe.Pointer(lParam))
-			visible, _, _ := procIsWindowVisible.Call(uintptr(hwnd))
-			if visible == 0 {
-				return 1
-			}
-			title := getWindowText(hwnd)
-			if title == "" {
-				return 1
-			}
-			for _, keyword := range ctx.keywords {
-				if containsFold(title, keyword) {
-					ctx.found = keyword
-					return 0
-				}
-			}
-			return 1
-		})
-	})
-	return callbackPtr
-}
-
-func containsFold(s, substr string) bool {
-	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
-}
-
-func getWindowText(hwnd windows.HWND) string {
-	length, _, _ := procGetWindowTextLen.Call(uintptr(hwnd))
+func windowText(hwnd uintptr) string {
+	length, _, _ := procGetWindowTextLen.Call(hwnd)
 	if length == 0 {
 		return ""
 	}
 	buf := make([]uint16, length+1)
-	ret, _, _ := procGetWindowTextW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&buf[0])), length+1)
-	if ret == 0 {
+	n, _, _ := procGetWindowText.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), length+1)
+	if n == 0 {
 		return ""
 	}
-	return windows.UTF16ToString(buf[:ret])
+	return windows.UTF16ToString(buf[:n])
 }
